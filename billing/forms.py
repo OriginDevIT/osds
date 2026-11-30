@@ -6,7 +6,7 @@ import json
 
 from django import forms
 
-from billing.models import Entitlement, Tier
+from billing.models import Entitlement, SlotPool, Tier
 
 _DT = forms.DateTimeInput(attrs={"type": "datetime-local"}, format="%Y-%m-%dT%H:%M")
 _DT_FORMATS = ["%Y-%m-%dT%H:%M", "%Y-%m-%d %H:%M", "%Y-%m-%d"]
@@ -107,3 +107,32 @@ class OverrideForm(forms.Form):
         self.fields["tier"].choices = [("", "— keep —")] + [
             (t.key, f"{t.name} (rank {t.rank})") for t in tiers
         ]
+
+
+class SlotPoolForm(forms.Form):
+    scope_type = forms.ChoiceField(choices=SlotPool.Scope.choices)
+    category = forms.ChoiceField(
+        required=False, label="Category", help_text="For category scopes."
+    )
+    locality = forms.CharField(
+        required=False, max_length=120, label="Location",
+        help_text="For location scopes; matches a listing's locality.",
+    )
+    tier = forms.ChoiceField()
+    capacity = forms.IntegerField(min_value=0)
+    locked = forms.IntegerField(
+        min_value=0, initial=0, help_text="Held back from sale; part of capacity."
+    )
+    default_listing = forms.CharField(
+        required=False, label="Default listing id",
+        help_text="Shown in an unsold slot. The listing's public id; blank for none.",
+    )
+
+    def __init__(self, *args, categories=(), tiers=(), editing: bool = False, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.fields["category"].choices = [("", "—")] + [(c.public_id, c.name) for c in categories]
+        self.fields["tier"].choices = [(t.key, t.name) for t in tiers]
+        if editing:
+            for name in ("scope_type", "category", "locality", "tier"):
+                self.fields[name].disabled = True
+                self.fields[name].required = False
