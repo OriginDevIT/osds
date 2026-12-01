@@ -10,13 +10,19 @@ when capacity changes.
 
 from __future__ import annotations
 
+from datetime import datetime, timedelta
+
 from django.db import IntegrityError, transaction
+from django.utils import timezone
 
 from audit import events
 from audit.command_log import settings_command
 from audit.outbox import emit
 from billing.models import Slot, SlotPool, Tier
 from directory.models import Category, Listing
+
+HOLD_TTL = timedelta(minutes=15)  # spec §6.6: holds expire after 15 minutes
+HOLD_RELEASE_REASONS = ("expired", "abandoned", "payment_failed")
 
 Scope = SlotPool.Scope
 State = Slot.State
@@ -281,24 +287,161 @@ def occupy_for_comp(tenant, listing: Listing, tier: Tier) -> Slot:
 
 
 def release_listing(tenant, listing: Listing, *, reason: str) -> int:
-    """Return every unit ``listing`` occupies to its pool. Runs inside the
-    caller's transaction; returns how many were released."""
-    held = list(
+    """Return every unit ``listing`` occupies to its pool, and end any hold it
+    has. Runs inside the caller's transaction; returns how many were freed."""
+    rows = list(
         Slot.all_tenants.select_for_update()
         .select_related("pool")
         .filter(tenant_id=tenant.pk, listing=listing, state__in=(State.OCCUPIED, State.HELD))
     )
-    for slot in held:
+    for slot in rows:
+        if slot.state == State.HELD:
+            _free_hold(slot, tenant, reason="abandoned")
+            continue
         slot.state, slot.listing = State.AVAILABLE, None
         slot.save(update_fields=["state", "listing"])
         emit(
             events.SLOT_RELEASED,
             subject=slot.public_id,
             tenant=tenant,
-            actor={"type": "system", "id": "billing"},
+            actor=_SYSTEM,
             data={
                 "pool_id": slot.pool.public_id, "previous_listing_id": listing.public_id,
                 "reason": reason,
             },
         )
-    return len(held)
+    return len(rows)
+
+
+# --- holds --------------------------------------------------------------------
+
+_SYSTEM = {"type": "system", "id": "billing"}
+
+
+def _free_hold(slot: Slot, tenant, *, reason: str) -> None:
+    slot.state, slot.listing, slot.hold_expires_at = State.AVAILABLE, None, None
+    slot.save(update_fields=["state", "listing", "hold_expires_at"])
+    emit(
+        events.SLOT_HOLD_RELEASED,
+        subject=slot.public_id,
+        tenant=tenant,
+        actor=_SYSTEM,
+        data={"reason": reason},
+    )
+
+
+def hold_slot(tenant, listing: Listing, tier: Tier, *, now: datetime | None = None) -> Slot:
+    """Take an atomic hold on one unit for ``listing`` as checkout starts.
+
+    The first buyer to reach the last unit gets it; the next is refused at once
+    with ``SlotsFull`` rather than after payment. A listing that already has a
+    live hold gets the same row back (no second event); one that already
+    occupies a unit is refused. Raises ``NoPool`` or ``SlotsFull`` and writes
+    nothing.
+    """
+    now = now or timezone.now()
+    with transaction.atomic():
+        mine = list(
+            Slot.all_tenants.select_for_update()
+            .select_related("pool")
+            .filter(tenant_id=tenant.pk, listing=listing, pool__tier=tier,
+                    state__in=(State.HELD, State.OCCUPIED))
+        )
+        for slot in mine:
+            if slot.state == State.OCCUPIED:
+                raise PoolError("This listing already occupies a slot.")
+        if mine:
+            return mine[0]
+        pools = pools_covering(tenant, tier, listing)
+        if not pools:
+            raise NoPool("No slot pool covers this listing for that tier.")
+        for pool in pools:
+            slot = lock_available_slot(pool)
+            if slot is None:
+                continue
+            slot.state, slot.listing = State.HELD, listing
+            slot.hold_expires_at = now + HOLD_TTL
+            slot.save(update_fields=["state", "listing", "hold_expires_at"])
+            emit(
+                events.SLOT_HELD,
+                subject=slot.public_id,
+                tenant=tenant,
+                actor=_SYSTEM,
+                data={
+                    "pool_id": pool.public_id, "listing_id": listing.public_id,
+                    "expires_at": slot.hold_expires_at.isoformat(),
+                },
+            )
+            return slot
+        raise SlotsFull("No slot is available in any pool covering this listing.")
+
+
+def release_hold(tenant, listing: Listing, *, reason: str) -> int:
+    """End ``listing``'s hold: the checkout was ``abandoned`` or the payment
+    failed. Returns how many holds were ended (0 when there was none)."""
+    if reason not in HOLD_RELEASE_REASONS:
+        raise PoolError(f"Unknown hold release reason {reason!r}.")
+    with transaction.atomic():
+        rows = list(
+            Slot.all_tenants.select_for_update()
+            .filter(tenant_id=tenant.pk, listing=listing, state=State.HELD)
+        )
+        for slot in rows:
+            _free_hold(slot, tenant, reason=reason)
+    return len(rows)
+
+
+def expire_holds(tenant, *, now: datetime, limit: int = 200) -> int:
+    """Free ``tenant``'s holds whose TTL has passed. A row whose payment landed
+    in the meantime is no longer held and is skipped."""
+    with transaction.atomic():
+        rows = list(
+            Slot.all_tenants.select_for_update(skip_locked=True)
+            .filter(tenant_id=tenant.pk, state=State.HELD, hold_expires_at__lte=now)
+            .order_by("id")[:limit]
+        )
+        for slot in rows:
+            _free_hold(slot, tenant, reason="expired")
+    return len(rows)
+
+
+def occupy_held(tenant, listing: Listing, *, term_days: int | None, ends_at: datetime | None,
+                now: datetime | None = None) -> Slot:
+    """Payment succeeded: turn ``listing``'s hold into an occupation. A hold
+    whose TTL lapsed but was not yet reaped still converts -- the money is
+    taken. If it was already reaped, a free unit is taken instead; with none
+    left ``SlotsFull`` is raised and nothing is written. Runs inside the
+    caller's transaction."""
+    if not transaction.get_connection().in_atomic_block:
+        raise PoolError("A slot is occupied inside a transaction.")
+    slot = (
+        Slot.all_tenants.select_for_update().select_related("pool")
+        .filter(tenant_id=tenant.pk, listing=listing, state=State.HELD)
+        .first()
+    )
+    if slot is None:
+        slot = _lock_any_available(tenant, listing)
+    slot.state, slot.listing, slot.hold_expires_at = State.OCCUPIED, listing, None
+    slot.save(update_fields=["state", "listing", "hold_expires_at"])
+    emit(
+        events.SLOT_OCCUPIED,
+        subject=slot.public_id,
+        tenant=tenant,
+        actor=_SYSTEM,
+        data={
+            "pool_id": slot.pool.public_id, "listing_id": listing.public_id,
+            "term_days": term_days,
+            "ends_at": ends_at.isoformat() if ends_at else None,
+        },
+    )
+    return slot
+
+
+def _lock_any_available(tenant, listing: Listing) -> Slot:
+    for tier in Tier.all_tenants.filter(tenant_id=tenant.pk, uses_slot=True):
+        for pool in pools_covering(tenant, tier, listing):
+            slot = lock_available_slot(pool)
+            if slot is not None:
+                slot.pool = pool
+                return slot
+    raise SlotsFull("No slot is available in any pool covering this listing.")

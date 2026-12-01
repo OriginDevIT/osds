@@ -31,6 +31,7 @@ RATE_LIMIT_PRUNE_EVERY = timedelta(hours=1)
 OWNER_AUTH_PRUNE_EVERY = timedelta(hours=1)
 ENTITLEMENT_TRANSITIONS_EVERY = timedelta(minutes=5)
 RENEWAL_NOTICES_EVERY = timedelta(hours=1)
+SLOT_HOLD_EXPIRY_EVERY = timedelta(minutes=1)
 COMMAND_LOG_RECONCILE_EVERY = timedelta(minutes=5)
 
 
@@ -116,5 +117,11 @@ def build_tick_registry(*, out: IO[str]) -> TickRegistry:
         "entitlement_renewal_notices",
         billing_jobs.renewal_notices,
         every=RENEWAL_NOTICES_EVERY,
+    )
+    # Slot holds lapse 15 minutes after checkout starts (spec §6.6).
+    registry.register(
+        "slot_hold_expiry",
+        billing_jobs.slot_hold_expiry,
+        every=SLOT_HOLD_EXPIRY_EVERY,
     )
     return registry

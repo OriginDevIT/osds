@@ -361,6 +361,16 @@ def apply_trigger(
         ):
             slots.release_listing(tenant, listing, reason="comp_ended")
 
+        # Paying for a slot-backed tier turns the hold taken at checkout into an
+        # occupation; a refund returns the unit.
+        if trigger in (Trigger.START, Trigger.START_TRIAL) and ent.tier.uses_slot:
+            slots.occupy_held(
+                tenant, listing, term_days=ent.term_days, ends_at=ent.current_period_end,
+                now=now,
+            )
+        elif trigger == Trigger.REFUND:
+            slots.release_listing(tenant, listing, reason="refund")
+
         # The effective tier, and the rank-0 name the downgrade event carries.
         target = effective_tier(tenant, ent)
         facts["to_tier"] = target.key if target else None

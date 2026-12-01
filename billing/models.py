@@ -354,6 +354,7 @@ class Slot(models.Model):
         "directory.Listing", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="slots",
     )
+    hold_expires_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
 
     objects = TenantScopedManager()
@@ -361,7 +362,10 @@ class Slot(models.Model):
 
     class Meta:
         db_table = "slots"
-        indexes = [models.Index(fields=["pool", "state"])]
+        indexes = [
+            models.Index(fields=["pool", "state"]),
+            models.Index(fields=["state", "hold_expires_at"], name="slots_hold_expiry_idx"),
+        ]
 
     def __str__(self) -> str:
         return self.public_id
