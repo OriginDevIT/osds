@@ -16,10 +16,11 @@ Call with the tenant in ambient scope.
 
 from __future__ import annotations
 
+from django.db import transaction
 from django.utils import timezone
 
 from audit.command_log import log_conclude, log_received, require_autocommit
-from billing import entitlements, machine
+from billing import entitlements, machine, slots
 from billing.models import Entitlement, Tier
 from directory.models import Listing
 from tenants.models import StaffMembership
@@ -39,7 +40,9 @@ REFUSAL_TEXT = {
     "forbidden": "Your role does not allow this action.",
     "reason_required": "A reason is required.",
     "tier_unknown": "Choose a tier.",
-    "tier_slot": "Slot-backed tiers are not available yet.",
+    "tier_slot": "An override cannot place a listing on a slot-backed tier; comp it instead.",
+    "no_pool": "No slot pool covers that listing for this tier.",
+    "slot_full": "No slot is available in any pool covering that listing.",
     "listing_unknown": "No such listing.",
     "expiry_in_past": "The expiry must be in the future.",
     "not_comped": "Only a comped listing can be revoked.",
@@ -89,11 +92,11 @@ def _run(tenant, *, command, operator, listing, payload, apply):
     return outcome
 
 
-def _tier(tenant, tier_key) -> Tier:
+def _tier(tenant, tier_key, *, allow_slot=False) -> Tier:
     tier = Tier.objects.filter(tenant=tenant, key=tier_key).first() if tier_key else None
     if tier is None:
         raise EntitlementRefused("tier_unknown")
-    if tier.uses_slot:
+    if tier.uses_slot and not allow_slot:
         raise EntitlementRefused("tier_slot")
     return tier
 
@@ -114,13 +117,23 @@ def grant_comp(tenant, *, listing: Listing, operator, tier_key: str, reason: str
 
     def apply(actor):
         why = _reason(reason)
-        tier = _tier(tenant, tier_key)
+        tier = _tier(tenant, tier_key, allow_slot=True)
         if expires_at is not None and expires_at <= now:
             raise EntitlementRefused("expiry_in_past")
-        return entitlements.apply_trigger(
-            tenant, listing, machine.Trigger.GRANT, now=now, actor=actor,
-            tier=tier, operator=operator, reason=why, expires_at=expires_at,
-        )
+        # One transaction: the comp and its slot stand or fall together.
+        with transaction.atomic():
+            outcome = entitlements.apply_trigger(
+                tenant, listing, machine.Trigger.GRANT, now=now, actor=actor,
+                tier=tier, operator=operator, reason=why, expires_at=expires_at,
+            )
+            if tier.uses_slot:
+                try:
+                    slots.occupy_for_comp(tenant, listing, tier)
+                except slots.NoPool as exc:
+                    raise EntitlementRefused("no_pool") from exc
+                except slots.SlotsFull as exc:
+                    raise EntitlementRefused("slot_full") from exc
+        return outcome
 
     return _run(tenant, command="entitlement.grant", operator=operator, listing=listing,
                 payload={"tier": tier_key, "expires": expires_at is not None}, apply=apply)

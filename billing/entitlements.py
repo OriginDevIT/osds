@@ -31,7 +31,7 @@ from django.db import transaction
 
 from audit import events
 from audit.outbox import emit
-from billing import machine, notices
+from billing import machine, notices, slots
 from billing.machine import GRACE, DUNNING, Trigger
 from billing.models import Entitlement, Tier
 from directory import services as directory_services
@@ -350,8 +350,16 @@ def apply_trigger(
             raise machine.NotDue(trigger)
 
         prior_tier = listing.current_tier
+        prior_tier_id = ent.tier_id
         facts = _mutate(ent, trigger, rule, now, params)
         ent.save()
+        # A comp's slot goes back when the comp ends, moves tier, or is granted
+        # again (the grant then takes a fresh one). Lock order stays entitlement,
+        # listing, slot.
+        if prior == S.COMPED and (
+            ent.status != S.COMPED or ent.tier_id != prior_tier_id or trigger == Trigger.GRANT
+        ):
+            slots.release_listing(tenant, listing, reason="comp_ended")
 
         # The effective tier, and the rank-0 name the downgrade event carries.
         target = effective_tier(tenant, ent)
