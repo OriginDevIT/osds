@@ -213,14 +213,17 @@ class StoragePageTests(_Mixin, TransactionTestCase):
         self.assertEqual(storage_mod.load_secrets(self.tenant, "s3"), {"access_key": "AK", "secret_key": "SK"})
 
     def test_a_failed_probe_saves_nothing(self):
+        # Long and distinctive so a random token elsewhere in the page (the
+        # CSRF value, for one) cannot contain it by chance.
+        secret = "probe-secret-7f3a9c1e-5b2d-4e8a-9d60-c1a4b7e2f835"
         with mock.patch("tenants.storage_forms.build_storage"), \
                 mock.patch("tenants.storage_forms.check_storage", side_effect=StorageConfigError("denied")):
             r = self.client.post(self.url, {
                 "backend": "s3", "s3_bucket": "b", "s3_region": "r",
-                "s3_access_key": "AK", "s3_secret_key": "SK",
+                "s3_access_key": "AK", "s3_secret_key": secret,
             }, HTTP_HOST="acme.test")
         self.assertEqual(r.status_code, 200)
-        self.assertNotContains(r, "SK")
+        self.assertNotContains(r, secret)
         self.tenant.refresh_from_db()
         self.assertNotIn("storage", self.tenant.settings)
 
