@@ -1,0 +1,30 @@
+{% extends "directory/admin/base.html" %}
+{% block title %}Slot pools{% endblock %}
+{% block content %}
+<p><a href="{% url 'directory_admin:index' %}">&larr; Admin home</a></p>
+<h1>Slot pools</h1>
+<p><a href="{% url 'billing_admin:pool-create' %}">New pool</a></p>
+<table>
+  <thead><tr><th>Scope</th><th>Category</th><th>Location</th><th>Tier</th><th>Capacity</th><th>Locked</th><th>Sellable</th><th></th></tr></thead>
+  <tbody>
+  {% for p in pools %}
+    <tr>
+      <td>{{ p.get_scope_type_display }}</td>
+      <td>{{ p.category.name|default:"—" }}</td>
+      <td>{{ p.locality|default:"—" }}</td>
+      <td>{{ p.tier.name }}</td>
+      <td>{{ p.capacity }}</td>
+      <td>{{ p.locked }}</td>
+      <td>{{ p.sellable }}</td>
+      <td>
+        <a href="{% url 'billing_admin:pool-edit' public_id=p.public_id %}">Edit</a>
+        <form method="post" style="display:inline" action="{% url 'billing_admin:pool-delete' public_id=p.public_id %}"
+              onsubmit="return confirm('Delete this pool?');">{% csrf_token %}<button type="submit">Delete</button></form>
+      </td>
+    </tr>
+  {% empty %}
+    <tr><td colspan="8" class="muted">No pools yet.</td></tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% endblock %}

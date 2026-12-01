@@ -95,3 +95,11 @@ def media_id() -> str:
 
 def scp_id() -> str:
     return _prefixed("scp_")
+
+
+def pool_id() -> str:
+    return _prefixed("pool_")
+
+
+def slot_id() -> str:
+    return _prefixed("slot_")

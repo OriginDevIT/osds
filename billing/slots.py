@@ -1,0 +1,219 @@
+"""Slot pools and capacity (spec §6.6).
+
+A pool owns one ``Slot`` row per unit of capacity. Sellable capacity is
+``capacity - locked - occupied``. A buyer takes an available row with
+``SELECT ... FOR UPDATE SKIP LOCKED`` -- the row is the lock, so over-selling is
+impossible by construction. Pool writes are operator commands: one
+``settings.update`` row each, and ``slot.capacity_changed`` through the outbox
+when capacity changes.
+"""
+
+from __future__ import annotations
+
+from django.db import IntegrityError, transaction
+
+from audit import events
+from audit.command_log import settings_command
+from audit.outbox import emit
+from billing.models import Slot, SlotPool, Tier
+from directory.models import Category, Listing
+
+Scope = SlotPool.Scope
+State = Slot.State
+
+_IN_USE = (State.HELD, State.OCCUPIED, State.RELEASING)
+
+
+class PoolError(ValueError):
+    """A pool value core refuses. Nothing is written."""
+
+
+def pool_value(pool: SlotPool) -> dict:
+    return {
+        "scope_type": pool.scope_type,
+        "category": pool.category.public_id if pool.category_id else None,
+        "locality": pool.locality,
+        "tier": pool.tier.key,
+        "capacity": pool.capacity,
+        "locked": pool.locked,
+        "default_listing_id": pool.default_listing.public_id if pool.default_listing_id else None,
+    }
+
+
+def sellable(pool: SlotPool) -> int:
+    """``capacity - locked - occupied`` (spec §6.6)."""
+    occupied = Slot.all_tenants.filter(tenant_id=pool.tenant_id, pool=pool, state=State.OCCUPIED).count()
+    return max(pool.capacity - pool.locked - occupied, 0)
+
+
+def lock_available_slot(pool: SlotPool) -> Slot | None:
+    """Take one available row of ``pool`` under a row lock, or ``None`` when every
+    available row is already taken by a concurrent transaction. The lock lasts
+    until the caller's transaction ends, so this must run inside one."""
+    if not transaction.get_connection().in_atomic_block:
+        raise PoolError("A slot is allocated inside a transaction.")
+    return (
+        Slot.all_tenants.select_for_update(skip_locked=True)
+        .filter(tenant_id=pool.tenant_id, pool=pool, state=State.AVAILABLE)
+        .order_by("id")
+        .first()
+    )
+
+
+def _validate_scope(tenant, scope_type, category, locality) -> None:
+    if scope_type not in Scope.values:
+        raise PoolError("Choose a scope: category, location, category and location, or global.")
+    wants_category = scope_type in (Scope.CATEGORY, Scope.CATEGORY_LOCATION)
+    wants_locality = scope_type in (Scope.LOCATION, Scope.CATEGORY_LOCATION)
+    if wants_category and category is None:
+        raise PoolError("This scope needs a category.")
+    if not wants_category and category is not None:
+        raise PoolError("This scope does not take a category.")
+    if wants_locality and not locality:
+        raise PoolError("This scope needs a location.")
+    if not wants_locality and locality:
+        raise PoolError("This scope does not take a location.")
+    if category is not None and category.tenant_id != tenant.pk:
+        raise PoolError("That category does not belong to this directory.")
+
+
+def _validate_numbers(capacity, locked) -> None:
+    if capacity is None or capacity < 0 or locked is None or locked < 0:
+        raise PoolError("Capacity and locked are zero or more.")
+    if locked > capacity:
+        raise PoolError("Locked cannot exceed capacity.")
+
+
+def _check_listing(tenant, listing) -> None:
+    if listing is not None and listing.tenant_id != tenant.pk:
+        raise PoolError("That listing does not belong to this directory.")
+
+
+def _emit_capacity(pool: SlotPool, *, actor, before: int, after: int) -> None:
+    emit(
+        events.SLOT_CAPACITY_CHANGED,
+        subject=pool.public_id,
+        tenant=pool.tenant,
+        actor={"type": "admin", "id": actor.public_id},
+        data={
+            "pool_id": pool.public_id, "from": before, "to": after,
+            "changed_by": actor.public_id,
+        },
+    )
+
+
+def create_pool(tenant, *, scope_type, tier: Tier, capacity: int, locked: int = 0,
+                category: Category | None = None, locality: str = "",
+                default_listing: Listing | None = None, actor) -> SlotPool:
+    with settings_command(tenant, actor, page="slots", op="add", refused=(PoolError,)) as cmd:
+        pool = _create_pool(
+            tenant, scope_type=scope_type, tier=tier, capacity=capacity, locked=locked,
+            category=category, locality=(locality or "").strip(),
+            default_listing=default_listing, actor=actor,
+        )
+        cmd.named(*pool_value(pool))
+    return pool
+
+
+@transaction.atomic
+def _create_pool(tenant, *, scope_type, tier, capacity, locked, category, locality,
+                 default_listing, actor) -> SlotPool:
+    _validate_scope(tenant, scope_type, category, locality)
+    _validate_numbers(capacity, locked)
+    _check_listing(tenant, default_listing)
+    if tier.tenant_id != tenant.pk:
+        raise PoolError("That tier does not belong to this directory.")
+    try:
+        with transaction.atomic():
+            pool = SlotPool.objects.create(
+                tenant=tenant, scope_type=scope_type, category=category, locality=locality,
+                tier=tier, capacity=capacity, locked=locked, default_listing=default_listing,
+            )
+    except IntegrityError as exc:
+        raise PoolError("A pool for that scope and tier already exists.") from exc
+    Slot.objects.bulk_create(
+        [Slot(tenant=tenant, pool=pool, state=State.LOCKED) for _ in range(locked)]
+        + [Slot(tenant=tenant, pool=pool, state=State.AVAILABLE) for _ in range(capacity - locked)]
+    )
+    _emit_capacity(pool, actor=actor, before=0, after=capacity)
+    return pool
+
+
+_CHANGEABLE = ("capacity", "locked", "default_listing")
+
+
+def update_pool(pool: SlotPool, *, actor, **changes) -> SlotPool:
+    """Change capacity, locked count or default listing. Scope and tier are the
+    pool's identity and cannot change."""
+    with settings_command(pool.tenant, actor, page="slots", refused=(PoolError,)) as cmd:
+        before = pool_value(pool)
+        _update_pool(pool, actor=actor, **changes)
+        cmd.changed(before, pool_value(pool))
+    return pool
+
+
+@transaction.atomic
+def _update_pool(pool: SlotPool, *, actor, **changes) -> SlotPool:
+    unknown = set(changes) - set(_CHANGEABLE)
+    if unknown:
+        raise PoolError(f"Unknown or fixed field(s): {', '.join(sorted(unknown))}")
+    # Lock the pool so two edits serialise, then work from the stored values.
+    locked_pool = SlotPool.objects.select_for_update().get(pk=pool.pk)
+    old_capacity, old_locked = locked_pool.capacity, locked_pool.locked
+    capacity = changes.get("capacity", old_capacity)
+    locked = changes.get("locked", old_locked)
+    listing = changes.get("default_listing", locked_pool.default_listing)
+    _validate_numbers(capacity, locked)
+    _check_listing(pool.tenant, listing)
+
+    rows = Slot.objects.select_for_update().filter(pool=locked_pool)
+    in_use = rows.filter(state__in=_IN_USE).count()
+    if capacity < in_use + locked:
+        raise PoolError(
+            "Capacity cannot drop below the slots that are locked or in use "
+            f"({in_use + locked})."
+        )
+
+    # Rows are the capacity: reshape them to (locked, in-use, available).
+    locked_rows = list(rows.filter(state=State.LOCKED).order_by("id").values_list("pk", flat=True))
+    available = list(rows.filter(state=State.AVAILABLE).order_by("id").values_list("pk", flat=True))
+    if locked > len(locked_rows):
+        take = available[: locked - len(locked_rows)]
+        Slot.objects.filter(pk__in=take).update(state=State.LOCKED)
+        available = available[len(take):]
+    elif locked < len(locked_rows):
+        free = locked_rows[locked:]
+        Slot.objects.filter(pk__in=free).update(state=State.AVAILABLE)
+        available = available + free
+    want_available = capacity - locked - in_use
+    if want_available > len(available):
+        Slot.objects.bulk_create(
+            [Slot(tenant=pool.tenant, pool=locked_pool, state=State.AVAILABLE)
+             for _ in range(want_available - len(available))]
+        )
+    elif want_available < len(available):
+        Slot.objects.filter(pk__in=available[want_available:]).delete()
+
+    locked_pool.capacity, locked_pool.locked, locked_pool.default_listing = capacity, locked, listing
+    locked_pool.save()
+    pool.capacity, pool.locked, pool.default_listing = capacity, locked, listing
+    pool.updated_at = locked_pool.updated_at
+    if capacity != old_capacity:
+        _emit_capacity(pool, actor=actor, before=old_capacity, after=capacity)
+    return pool
+
+
+def delete_pool(pool: SlotPool, *, actor) -> None:
+    """Refused while any slot is held, occupied or releasing."""
+    with settings_command(pool.tenant, actor, page="slots", op="remove", refused=(PoolError,)):
+        _delete_pool(pool, actor=actor)
+
+
+@transaction.atomic
+def _delete_pool(pool: SlotPool, *, actor) -> None:
+    locked_pool = SlotPool.objects.select_for_update().get(pk=pool.pk)
+    if Slot.objects.select_for_update().filter(pool=locked_pool, state__in=_IN_USE).exists():
+        raise PoolError("Slots in this pool are held or occupied; it cannot be deleted.")
+    capacity = locked_pool.capacity
+    _emit_capacity(pool, actor=actor, before=capacity, after=0)
+    locked_pool.delete()

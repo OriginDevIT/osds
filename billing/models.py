@@ -12,7 +12,7 @@ from django.db import models
 from django.utils import timezone
 
 from osds.db import TenantScopedManager
-from osds.ids import chk_id, ent_id, tier_id
+from osds.ids import chk_id, ent_id, pool_id, slot_id, tier_id
 
 
 class Tier(models.Model):
@@ -269,3 +269,99 @@ class PaymentReceipt(models.Model):
 
     def __str__(self) -> str:
         return f"{self.adapter_id}:{self.external_event_id}"
+
+
+class SlotPool(models.Model):
+    """A fixed supply of premium placements for one tier in one scope (spec §6.6).
+
+    ``capacity`` is the number of ``Slot`` rows the pool owns; ``locked`` is how
+    many of them are held back from sale. Sellable capacity is
+    ``capacity - locked - occupied``.
+    """
+
+    class Scope(models.TextChoices):
+        CATEGORY = "category", "Category"
+        LOCATION = "location", "Location"
+        CATEGORY_LOCATION = "category_location", "Category and location"
+        GLOBAL = "global", "Global"
+
+    tenant = models.ForeignKey(
+        "tenants.Tenant", on_delete=models.CASCADE, related_name="slot_pools"
+    )
+    public_id = models.CharField(
+        max_length=40, unique=True, editable=False, default=pool_id
+    )
+    scope_type = models.CharField(max_length=20, choices=Scope.choices)
+    category = models.ForeignKey(
+        "directory.Category", null=True, blank=True, on_delete=models.PROTECT,
+        related_name="slot_pools",
+    )
+    # The location half of a scope: matches ``Listing.locality``.
+    locality = models.CharField(max_length=120, blank=True)
+    tier = models.ForeignKey(Tier, on_delete=models.PROTECT, related_name="slot_pools")
+    capacity = models.PositiveIntegerField(default=0)
+    locked = models.PositiveIntegerField(default=0)
+    # Shown in unsold slots; null means none.
+    default_listing = models.ForeignKey(
+        "directory.Listing", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="default_for_pools",
+    )
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    objects = TenantScopedManager()
+    all_tenants = models.Manager()
+
+    class Meta:
+        db_table = "slot_pools"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["tenant", "tier", "scope_type", "category", "locality"],
+                name="uniq_slot_pool_scope_tier",
+                nulls_distinct=False,
+            ),
+            models.CheckConstraint(
+                condition=models.Q(locked__lte=models.F("capacity")),
+                name="slot_pool_locked_within_capacity",
+            ),
+        ]
+
+    def __str__(self) -> str:
+        return self.public_id
+
+
+class Slot(models.Model):
+    """One unit of a pool's capacity. The row is the lock: a buyer takes an
+    ``available`` row with ``SELECT ... FOR UPDATE SKIP LOCKED``, so the same
+    unit cannot be sold twice (spec §6.6)."""
+
+    class State(models.TextChoices):
+        AVAILABLE = "available", "Available"
+        LOCKED = "locked", "Locked"
+        HELD = "held", "Held"
+        OCCUPIED = "occupied", "Occupied"
+        RELEASING = "releasing", "Releasing"
+
+    tenant = models.ForeignKey(
+        "tenants.Tenant", on_delete=models.CASCADE, related_name="slots"
+    )
+    pool = models.ForeignKey(SlotPool, on_delete=models.CASCADE, related_name="slots")
+    public_id = models.CharField(
+        max_length=40, unique=True, editable=False, default=slot_id
+    )
+    state = models.CharField(max_length=10, choices=State.choices, default=State.AVAILABLE)
+    listing = models.ForeignKey(
+        "directory.Listing", null=True, blank=True, on_delete=models.SET_NULL,
+        related_name="slots",
+    )
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+
+    objects = TenantScopedManager()
+    all_tenants = models.Manager()
+
+    class Meta:
+        db_table = "slots"
+        indexes = [models.Index(fields=["pool", "state"])]
+
+    def __str__(self) -> str:
+        return self.public_id

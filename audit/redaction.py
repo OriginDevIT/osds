@@ -111,6 +111,7 @@ NO_PII: "frozenset[str]" = frozenset(
         "entitlement.restored",
         "entitlement.renewal_due",
         "entitlement.expired",
+        "slot.capacity_changed",  # pool and actor ids, two integers
     }
 )
 

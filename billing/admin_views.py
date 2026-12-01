@@ -12,11 +12,11 @@ from django.shortcuts import get_object_or_404, redirect, render
 from django.views.decorators.http import require_POST
 
 from audit.models import OutboxEvent
-from billing import commands, tiers
-from billing.forms import GrantCompForm, OverrideForm, RevokeForm, TierForm
-from billing.models import Entitlement, Tier
+from billing import commands, slots, tiers
+from billing.forms import GrantCompForm, OverrideForm, RevokeForm, SlotPoolForm, TierForm
+from billing.models import Entitlement, SlotPool, Tier
 from directory.access import tenant_admin_required
-from directory.models import Listing
+from directory.models import Category, Listing
 from tenants.models import StaffMembership
 
 _ADMIN = tenant_admin_required(StaffMembership.Role.ADMIN)
@@ -93,6 +93,105 @@ def tier_delete(request, key):
     else:
         messages.success(request, f"Deleted tier “{key}”.")
     return redirect("billing_admin:tier-list")
+
+
+# --- slot pools --------------------------------------------------------------
+
+
+def _pool_form(request, data=None, **kwargs):
+    return SlotPoolForm(
+        data, categories=list(Category.objects.order_by("name")),
+        tiers=list(Tier.objects.order_by("rank")), **kwargs,
+    )
+
+
+def _default_listing(form):
+    """The listing a pool shows when unsold, or a form error."""
+    public_id = form.cleaned_data["default_listing"].strip()
+    if not public_id:
+        return None, True
+    listing = Listing.objects.filter(public_id=public_id).first()
+    if listing is None:
+        form.add_error("default_listing", "No listing with that id.")
+    return listing, listing is not None
+
+
+@_ADMIN
+def pool_list(request):
+    rows = list(SlotPool.objects.select_related("category", "tier").order_by("scope_type", "id"))
+    for row in rows:
+        row.sellable = slots.sellable(row)
+    return render(request, "billing/admin/pool_list.html", {"pools": rows})
+
+
+@_ADMIN
+def pool_create(request):
+    form = _pool_form(request, request.POST or None)
+    if request.method == "POST" and form.is_valid():
+        cd = form.cleaned_data
+        listing, ok = _default_listing(form)
+        if ok:
+            try:
+                slots.create_pool(
+                    request.tenant, scope_type=cd["scope_type"], actor=request.user,
+                    category=Category.objects.filter(public_id=cd["category"]).first()
+                    if cd["category"] else None,
+                    locality=cd["locality"], tier=get_object_or_404(Tier.objects, key=cd["tier"]),
+                    capacity=cd["capacity"], locked=cd["locked"], default_listing=listing,
+                )
+            except slots.PoolError as exc:
+                form.add_error(None, str(exc))
+            else:
+                messages.success(request, "Created pool.")
+                return redirect("billing_admin:pool-list")
+    return render(request, "billing/admin/pool_form.html", {"form": form, "mode": "create"})
+
+
+@_ADMIN
+def pool_edit(request, public_id):
+    pool = get_object_or_404(
+        SlotPool.objects.select_related("category", "tier", "default_listing"),
+        public_id=public_id,
+    )
+    initial = {
+        "scope_type": pool.scope_type,
+        "category": pool.category.public_id if pool.category_id else "",
+        "locality": pool.locality, "tier": pool.tier.key, "capacity": pool.capacity,
+        "locked": pool.locked,
+        "default_listing": pool.default_listing.public_id if pool.default_listing_id else "",
+    }
+    form = _pool_form(request, request.POST or None, initial=initial, editing=True)
+    if request.method == "POST" and form.is_valid():
+        cd = form.cleaned_data
+        listing, ok = _default_listing(form)
+        if ok:
+            try:
+                slots.update_pool(
+                    pool, actor=request.user, capacity=cd["capacity"], locked=cd["locked"],
+                    default_listing=listing,
+                )
+            except slots.PoolError as exc:
+                form.add_error(None, str(exc))
+            else:
+                messages.success(request, "Saved.")
+                return redirect("billing_admin:pool-list")
+    return render(
+        request, "billing/admin/pool_form.html",
+        {"form": form, "mode": "edit", "pool": pool, "sellable": slots.sellable(pool)},
+    )
+
+
+@_ADMIN
+@require_POST
+def pool_delete(request, public_id):
+    pool = get_object_or_404(SlotPool.objects.select_related("tier"), public_id=public_id)
+    try:
+        slots.delete_pool(pool, actor=request.user)
+    except slots.PoolError as exc:
+        messages.error(request, str(exc))
+    else:
+        messages.success(request, "Deleted pool.")
+    return redirect("billing_admin:pool-list")
 
 
 # --- entitlements ------------------------------------------------------------
