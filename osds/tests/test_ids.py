@@ -32,6 +32,8 @@ _FACTORIES = [
     (ids.imp_id, "imp_"),
     (ids.media_id, "media_"),
     (ids.scp_id, "scp_"),
+    (ids.pool_id, "pool_"),
+    (ids.slot_id, "slot_"),
 ]
 
 
