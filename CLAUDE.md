@@ -210,12 +210,13 @@ until it has run.
 Maintainer prompts are written to run with auto mode on. These rules hold
 whether or not an individual action is approved.
 
-- Git is read-only except `git add`, `git add -N`, and creating the branch a
-  prompt names. Never run `checkout -- <path>`, `restore`, `reset`, `clean`,
-  `stash`, `rebase`, `commit`, `push`, `merge`, `branch -D` or any `worktree`
-  command. The maintainer commits.
-- Stop before committing. Report `git diff --stat` (after `git add -N .`), test
-  results, and every deviation from the agreed plan.
+- When a task names a branch, commit on it and push to the fork early and as
+  you go, only from the working tree the task names - never from a scratch 
+  clone. Never merge; the maintainer merges.
+- Rebase only when a task names it. Never run checkout -- <path>, restore, 
+  reset, clean, stash, merge, branch -D or any worktree command.
+- Report git diff --stat, test results, and every deviation from the agreed
+  plan.
 - A "report a plan" prompt changes no files.
 - Write only inside the working tree and the OS temp directory. Scratch clones
   go under temp and are deleted when done.
