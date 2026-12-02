@@ -217,3 +217,88 @@ def _delete_pool(pool: SlotPool, *, actor) -> None:
     capacity = locked_pool.capacity
     _emit_capacity(pool, actor=actor, before=capacity, after=0)
     locked_pool.delete()
+
+
+# --- comps --------------------------------------------------------------------
+
+
+class NoPool(PoolError):
+    """No pool of the tier covers the listing."""
+
+
+class SlotsFull(PoolError):
+    """Every covering pool has no sellable unit left."""
+
+
+# Most specific scope first: a comp draws on the narrowest pool with room.
+_SPECIFICITY = {
+    Scope.CATEGORY_LOCATION: 0, Scope.CATEGORY: 1, Scope.LOCATION: 2, Scope.GLOBAL: 3,
+}
+
+
+def pools_covering(tenant, tier: Tier, listing: Listing) -> list[SlotPool]:
+    """Pools of ``tier`` whose scope contains ``listing``, most specific first."""
+    category_ids = set(listing.categories.values_list("pk", flat=True))
+    locality = listing.locality
+    found = []
+    for pool in SlotPool.objects.filter(tenant=tenant, tier=tier):
+        wants_category = pool.scope_type in (Scope.CATEGORY, Scope.CATEGORY_LOCATION)
+        wants_locality = pool.scope_type in (Scope.LOCATION, Scope.CATEGORY_LOCATION)
+        if wants_category and pool.category_id not in category_ids:
+            continue
+        if wants_locality and (not locality or pool.locality != locality):
+            continue
+        found.append(pool)
+    return sorted(found, key=lambda p: (_SPECIFICITY[p.scope_type], p.pk))
+
+
+def occupy_for_comp(tenant, listing: Listing, tier: Tier) -> Slot:
+    """Consume one unit of sellable capacity for a comped ``listing``. Runs inside
+    the caller's transaction; raises ``NoPool`` or ``SlotsFull`` and writes
+    nothing. A comp has no term, so ``slot.occupied`` carries a null
+    ``term_days`` and the comp's end is the release."""
+    pools = pools_covering(tenant, tier, listing)
+    if not pools:
+        raise NoPool("No slot pool covers this listing for that tier.")
+    for pool in pools:
+        slot = lock_available_slot(pool)
+        if slot is None:
+            continue
+        slot.state, slot.listing = State.OCCUPIED, listing
+        slot.save(update_fields=["state", "listing"])
+        emit(
+            events.SLOT_OCCUPIED,
+            subject=slot.public_id,
+            tenant=tenant,
+            actor={"type": "system", "id": "billing"},
+            data={
+                "pool_id": pool.public_id, "listing_id": listing.public_id,
+                "term_days": None, "ends_at": None,
+            },
+        )
+        return slot
+    raise SlotsFull("No slot is available in any pool covering this listing.")
+
+
+def release_listing(tenant, listing: Listing, *, reason: str) -> int:
+    """Return every unit ``listing`` occupies to its pool. Runs inside the
+    caller's transaction; returns how many were released."""
+    held = list(
+        Slot.all_tenants.select_for_update()
+        .select_related("pool")
+        .filter(tenant_id=tenant.pk, listing=listing, state__in=(State.OCCUPIED, State.HELD))
+    )
+    for slot in held:
+        slot.state, slot.listing = State.AVAILABLE, None
+        slot.save(update_fields=["state", "listing"])
+        emit(
+            events.SLOT_RELEASED,
+            subject=slot.public_id,
+            tenant=tenant,
+            actor={"type": "system", "id": "billing"},
+            data={
+                "pool_id": slot.pool.public_id, "previous_listing_id": listing.public_id,
+                "reason": reason,
+            },
+        )
+    return len(held)

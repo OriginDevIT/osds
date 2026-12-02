@@ -81,14 +81,6 @@ class CommandTests(BillingTransactionTestCase):
                 self.assertEqual(self.last_log("entitlement.grant").outcome, "rejected")
         self.assertFalse(Entitlement.all_tenants.exists())
 
-    def test_slot_backed_tiers_cannot_be_comped_yet(self):
-        from billing.models import Tier
-
-        Tier.all_tenants.filter(pk=self.featured.pk).update(uses_slot=True)
-        with self.assertRaises(commands.EntitlementRefused) as cm:
-            self.grant()
-        self.assertEqual(cm.exception.reason, "tier_slot")
-
     def test_a_comp_with_an_expiry(self):
         end = timezone.now() + timedelta(days=30)
         self.grant(expires_at=end)

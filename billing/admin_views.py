@@ -41,7 +41,7 @@ def _tier_initial(tier: Tier) -> dict:
 
     return {
         "key": tier.key, "name": tier.name, "rank": tier.rank,
-        "purchasable": tier.purchasable, "price_minor": tier.price_minor,
+        "purchasable": tier.purchasable, "uses_slot": tier.uses_slot, "price_minor": tier.price_minor,
         "currency": tier.currency, "interval": tier.interval,
         "trial_days": tier.trial_days, "badge_label": tier.badge_label,
         "perks": json.dumps(tier.perks) if tier.perks else "",
@@ -203,7 +203,7 @@ def entitlement_list(request):
     rows = Entitlement.objects.select_related("listing", "tier").order_by("-updated_at")
     if status in Entitlement.Status.values:
         rows = rows.filter(status=status)
-    tier_rows = list(Tier.objects.filter(uses_slot=False).order_by("rank"))
+    tier_rows = list(Tier.objects.order_by("rank"))
     return render(
         request,
         "billing/admin/entitlement_list.html",
@@ -248,7 +248,7 @@ def _refused(request, exc):
 @_MANAGER
 @require_POST
 def entitlement_grant(request):
-    tier_rows = list(Tier.objects.filter(uses_slot=False).order_by("rank"))
+    tier_rows = list(Tier.objects.order_by("rank"))
     form = GrantCompForm(request.POST, tiers=tier_rows)
     if not form.is_valid():
         messages.error(request, "Fill in the listing, tier and reason.")

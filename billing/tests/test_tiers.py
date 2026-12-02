@@ -46,7 +46,7 @@ class TierServiceTests(BillingTransactionTestCase):
             {"key": "Bad Key!"},
             {"name": " "},
             {"rank": -1},
-            {"uses_slot": True},
+            {"uses_slot": True, "rank": 0},
             {"perks": []},
             {"purchasable": True},  # no price
             {"purchasable": True, "price_minor": 100, "currency": "us", "interval": "month"},

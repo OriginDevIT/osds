@@ -5,7 +5,9 @@ A tier is configuration, like a listing type: writing one emits
 the only caller. Tiers are tenant-scoped rows; the rank-0 tier is the fallback
 and the free one.
 
-Slots are post-launch, so a tier with ``uses_slot`` is refused until they land.
+A tier with ``uses_slot`` draws on the capacity of a slot pool (spec §6.6). The
+flag is fixed once an entitlement or a pool points at the tier, so a listing
+never holds a slot-backed tier without a slot behind it, or the reverse.
 """
 
 from __future__ import annotations
@@ -17,7 +19,7 @@ from django.db import IntegrityError, transaction
 from audit import events
 from audit.command_log import settings_command
 from audit.outbox import emit
-from billing.models import Entitlement, Tier
+from billing.models import Entitlement, SlotPool, Tier
 from directory.models import Listing
 
 _KEY = re.compile(r"^[a-z0-9][a-z0-9-]{0,48}$")
@@ -53,8 +55,8 @@ def _validate(*, key, name, rank, purchasable, uses_slot, price_minor, currency,
         errors.append("A name is required.")
     if rank is None or rank < 0:
         errors.append("The rank is zero or more.")
-    if uses_slot:
-        errors.append("Slot-backed tiers are not available yet.")
+    if uses_slot and rank == 0:
+        errors.append("The rank-0 tier is the free fallback and cannot be slot-backed.")
     if not isinstance(perks, dict):
         errors.append("Perks must be an object.")
     if purchasable:
@@ -116,7 +118,7 @@ def _create_tier(tenant, *, key, name, rank, purchasable, uses_slot, price_minor
         with transaction.atomic():
             tier = Tier.objects.create(
                 tenant=tenant, key=key, name=name.strip(), rank=rank,
-                purchasable=purchasable, uses_slot=False, price_minor=price_minor,
+                purchasable=purchasable, uses_slot=uses_slot, price_minor=price_minor,
                 currency=currency, interval=interval, trial_days=trial_days,
                 badge_label=badge_label, perks=perks,
             )
@@ -152,6 +154,13 @@ def _update_tier(tier: Tier, *, actor, **changes) -> Tier:
     if unknown:
         raise TierError(f"Unknown field(s): {', '.join(sorted(unknown))}")
     fields.update(changes)
+    if bool(fields["uses_slot"]) != tier.uses_slot and (
+        Entitlement.objects.filter(tier=tier).exists()
+        or SlotPool.objects.filter(tier=tier).exists()
+    ):
+        raise TierError(
+            "Whether a tier is slot-backed cannot change while listings or slot pools use it."
+        )
     fields["currency"] = (fields["currency"] or "").upper()
     _validate(key=tier.key, **fields)
     before = tier_value(tier)
@@ -159,7 +168,6 @@ def _update_tier(tier: Tier, *, actor, **changes) -> Tier:
         with transaction.atomic():
             for name, value in fields.items():
                 setattr(tier, name, value.strip() if name == "name" else value)
-            tier.uses_slot = False
             tier.save()
     except IntegrityError as exc:
         raise TierError("A tier with that rank already exists.") from exc

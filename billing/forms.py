@@ -26,6 +26,10 @@ class TierForm(forms.Form):
         min_value=0, help_text="0 is the free fallback tier. Higher ranks sort higher."
     )
     purchasable = forms.BooleanField(required=False)
+    uses_slot = forms.BooleanField(
+        required=False, label="Slot-backed",
+        help_text="Limited by the capacity of slot pools. Comps on it use up capacity.",
+    )
     price_minor = forms.IntegerField(
         required=False, min_value=1, label="Price (minor units)",
         help_text="Whole minor units: 1900 with USD is $19.00.",
@@ -70,6 +74,7 @@ class TierForm(forms.Form):
         cd = self.cleaned_data
         return {
             "name": cd["name"], "rank": cd["rank"], "purchasable": cd["purchasable"],
+            "uses_slot": cd["uses_slot"],
             "price_minor": cd.get("price_minor"), "currency": cd.get("currency", ""),
             "interval": cd.get("interval", ""), "trial_days": cd.get("trial_days"),
             "badge_label": cd.get("badge_label", ""), "perks": cd.get("perks", {}),
