@@ -124,4 +124,10 @@ def build_tick_registry(*, out: IO[str]) -> TickRegistry:
         billing_jobs.slot_hold_expiry,
         every=SLOT_HOLD_EXPIRY_EVERY,
     )
+    # Waitlist members hear ten days out that a unit may come free (spec §6.6).
+    registry.register(
+        "slot_waitlist_notices",
+        billing_jobs.slot_waitlist_notices,
+        every=RENEWAL_NOTICES_EVERY,
+    )
     return registry
