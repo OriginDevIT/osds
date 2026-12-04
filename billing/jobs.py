@@ -21,10 +21,11 @@ from django.db.models import Q
 from audit import events
 from audit.outbox import emit
 from audit.worker.tick import TickResult
-from billing import entitlements, machine
+from billing import entitlements, machine, slots
 from billing.machine import Trigger
-from billing.models import Entitlement
+from billing.models import Entitlement, Slot
 from osds.tenancy import tenant_context
+from tenants.models import Tenant
 
 CHUNK = 200
 
@@ -121,3 +122,21 @@ def _notify_renewal(ent: Entitlement, now) -> bool:
             },
         )
     return True
+
+
+def slot_hold_expiry(*, now) -> TickResult:
+    """Spec §6.6: a hold lasts 15 minutes, then the unit is sellable again.
+    Emits ``slot.hold_released`` (``expired``) per hold. Idempotent; a hold
+    whose payment landed first is already occupied and is not touched."""
+    tenant_ids = list(
+        Slot.all_tenants.filter(state=Slot.State.HELD, hold_expires_at__lte=now)
+        .order_by("tenant_id").values_list("tenant_id", flat=True).distinct()[:CHUNK]
+    )
+    done = 0
+    for tenant_id in tenant_ids:
+        tenant = Tenant.objects.get(pk=tenant_id)
+        with tenant_context(tenant):
+            done += slots.expire_holds(tenant, now=now, limit=CHUNK - done)
+        if done >= CHUNK:
+            break
+    return TickResult(done=done, more=done >= CHUNK)

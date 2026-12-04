@@ -250,6 +250,7 @@ _PII_KEYS = {"email", "phone_e164", "name", "message", "ip", "notes", "reason", 
 REVIEWED_NOT_PII = {
     ("listing.unpublished", "reason"): "a system reason code (downgrade, expiry), never typed by a person",
     ("claim.verification_failed", "reason"): "one of wrong_code, cooldown, locked, ineligible: fixed codes",
+    ("slot.hold_released", "reason"): "fixed codes only (expired, abandoned, or the code a release_hold caller passes: payment_failed), never typed by a person",
     ("slot.released", "reason"): "the sole caller (billing/entitlements.py) passes the fixed code comp_ended",
 }
 
