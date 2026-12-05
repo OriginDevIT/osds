@@ -285,6 +285,10 @@ class SlotPool(models.Model):
         CATEGORY_LOCATION = "category_location", "Category and location"
         GLOBAL = "global", "Global"
 
+    class BillingMode(models.TextChoices):
+        TERM = "term", "Fixed term"
+        RECURRING = "recurring", "Recurring"
+
     tenant = models.ForeignKey(
         "tenants.Tenant", on_delete=models.CASCADE, related_name="slot_pools"
     )
@@ -306,6 +310,15 @@ class SlotPool(models.Model):
         "directory.Listing", null=True, blank=True, on_delete=models.SET_NULL,
         related_name="default_for_pools",
     )
+    # How a unit is sold (spec §6.6): a fixed term core ends itself, or a
+    # recurring subscription that merely records its length.
+    billing_mode = models.CharField(
+        max_length=10, choices=BillingMode.choices, default=BillingMode.RECURRING
+    )
+    # 30, 60, 90 or 365 days; required for a fixed term.
+    term_days = models.PositiveSmallIntegerField(null=True, blank=True)
+    # A card-up-front trial may take a unit of this pool; off unless set.
+    trial_enabled = models.BooleanField(default=False)
     created_at = models.DateTimeField(default=timezone.now, editable=False)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -323,6 +336,14 @@ class SlotPool(models.Model):
             models.CheckConstraint(
                 condition=models.Q(locked__lte=models.F("capacity")),
                 name="slot_pool_locked_within_capacity",
+            ),
+            models.CheckConstraint(
+                condition=models.Q(term_days__isnull=True) | models.Q(term_days__in=[30, 60, 90, 365]),
+                name="slot_pool_term_days_offered",
+            ),
+            models.CheckConstraint(
+                condition=~models.Q(billing_mode="term", term_days__isnull=True),
+                name="slot_pool_term_needs_length",
             ),
         ]
 

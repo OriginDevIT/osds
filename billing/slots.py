@@ -22,6 +22,7 @@ from billing.models import Slot, SlotPool, Tier
 from directory.models import Category, Listing
 
 HOLD_TTL = timedelta(minutes=15)  # spec §6.6: holds expire after 15 minutes
+TERM_DAYS = (30, 60, 90, 365)  # spec §6.6: the lengths a pool may sell
 HOLD_RELEASE_REASONS = ("expired", "abandoned", "payment_failed")
 
 Scope = SlotPool.Scope
@@ -43,6 +44,9 @@ def pool_value(pool: SlotPool) -> dict:
         "capacity": pool.capacity,
         "locked": pool.locked,
         "default_listing_id": pool.default_listing.public_id if pool.default_listing_id else None,
+        "billing_mode": pool.billing_mode,
+        "term_days": pool.term_days,
+        "trial_enabled": pool.trial_enabled,
     }
 
 
@@ -90,6 +94,15 @@ def _validate_numbers(capacity, locked) -> None:
         raise PoolError("Locked cannot exceed capacity.")
 
 
+def _validate_terms(billing_mode, term_days) -> None:
+    if billing_mode not in SlotPool.BillingMode.values:
+        raise PoolError("Choose how the slot is sold: a fixed term or recurring.")
+    if term_days is not None and term_days not in TERM_DAYS:
+        raise PoolError("A term is 30, 60, 90 or 365 days.")
+    if billing_mode == SlotPool.BillingMode.TERM and term_days is None:
+        raise PoolError("A fixed-term pool needs a term length.")
+
+
 def _check_listing(tenant, listing) -> None:
     if listing is not None and listing.tenant_id != tenant.pk:
         raise PoolError("That listing does not belong to this directory.")
@@ -110,12 +123,15 @@ def _emit_capacity(pool: SlotPool, *, actor, before: int, after: int) -> None:
 
 def create_pool(tenant, *, scope_type, tier: Tier, capacity: int, locked: int = 0,
                 category: Category | None = None, locality: str = "",
-                default_listing: Listing | None = None, actor) -> SlotPool:
+                default_listing: Listing | None = None,
+                billing_mode: str = SlotPool.BillingMode.RECURRING,
+                term_days: int | None = None, trial_enabled: bool = False, actor) -> SlotPool:
     with settings_command(tenant, actor, page="slots", op="add", refused=(PoolError,)) as cmd:
         pool = _create_pool(
             tenant, scope_type=scope_type, tier=tier, capacity=capacity, locked=locked,
             category=category, locality=(locality or "").strip(),
-            default_listing=default_listing, actor=actor,
+            default_listing=default_listing, billing_mode=billing_mode,
+            term_days=term_days, trial_enabled=trial_enabled, actor=actor,
         )
         cmd.named(*pool_value(pool))
     return pool
@@ -123,9 +139,10 @@ def create_pool(tenant, *, scope_type, tier: Tier, capacity: int, locked: int = 
 
 @transaction.atomic
 def _create_pool(tenant, *, scope_type, tier, capacity, locked, category, locality,
-                 default_listing, actor) -> SlotPool:
+                 default_listing, billing_mode, term_days, trial_enabled, actor) -> SlotPool:
     _validate_scope(tenant, scope_type, category, locality)
     _validate_numbers(capacity, locked)
+    _validate_terms(billing_mode, term_days)
     _check_listing(tenant, default_listing)
     if tier.tenant_id != tenant.pk:
         raise PoolError("That tier does not belong to this directory.")
@@ -134,6 +151,7 @@ def _create_pool(tenant, *, scope_type, tier, capacity, locked, category, locali
             pool = SlotPool.objects.create(
                 tenant=tenant, scope_type=scope_type, category=category, locality=locality,
                 tier=tier, capacity=capacity, locked=locked, default_listing=default_listing,
+                billing_mode=billing_mode, term_days=term_days, trial_enabled=bool(trial_enabled),
             )
     except IntegrityError as exc:
         raise PoolError("A pool for that scope and tier already exists.") from exc
@@ -145,12 +163,15 @@ def _create_pool(tenant, *, scope_type, tier, capacity, locked, category, locali
     return pool
 
 
-_CHANGEABLE = ("capacity", "locked", "default_listing")
+_CHANGEABLE = (
+    "capacity", "locked", "default_listing", "billing_mode", "term_days", "trial_enabled",
+)
 
 
 def update_pool(pool: SlotPool, *, actor, **changes) -> SlotPool:
-    """Change capacity, locked count or default listing. Scope and tier are the
-    pool's identity and cannot change."""
+    """Change capacity, locked count, default listing or the term settings. Scope
+    and tier are the pool's identity and cannot change. New terms apply to later
+    purchases; units already occupied keep the term they were sold on."""
     with settings_command(pool.tenant, actor, page="slots", refused=(PoolError,)) as cmd:
         before = pool_value(pool)
         _update_pool(pool, actor=actor, **changes)
@@ -169,7 +190,10 @@ def _update_pool(pool: SlotPool, *, actor, **changes) -> SlotPool:
     capacity = changes.get("capacity", old_capacity)
     locked = changes.get("locked", old_locked)
     listing = changes.get("default_listing", locked_pool.default_listing)
+    billing_mode = changes.get("billing_mode", locked_pool.billing_mode)
+    term_days = changes.get("term_days", locked_pool.term_days)
     _validate_numbers(capacity, locked)
+    _validate_terms(billing_mode, term_days)
     _check_listing(pool.tenant, listing)
 
     rows = Slot.objects.select_for_update().filter(pool=locked_pool)
@@ -200,9 +224,13 @@ def _update_pool(pool: SlotPool, *, actor, **changes) -> SlotPool:
     elif want_available < len(available):
         Slot.objects.filter(pk__in=available[want_available:]).delete()
 
+    trial_enabled = bool(changes.get("trial_enabled", locked_pool.trial_enabled))
     locked_pool.capacity, locked_pool.locked, locked_pool.default_listing = capacity, locked, listing
+    locked_pool.billing_mode, locked_pool.term_days = billing_mode, term_days
+    locked_pool.trial_enabled = trial_enabled
     locked_pool.save()
     pool.capacity, pool.locked, pool.default_listing = capacity, locked, listing
+    pool.billing_mode, pool.term_days, pool.trial_enabled = billing_mode, term_days, trial_enabled
     pool.updated_at = locked_pool.updated_at
     if capacity != old_capacity:
         _emit_capacity(pool, actor=actor, before=old_capacity, after=capacity)
@@ -405,13 +433,37 @@ def expire_holds(tenant, *, now: datetime, limit: int = 200) -> int:
     return len(rows)
 
 
+class TrialsOff(PoolError):
+    """A trial asked for a unit of a pool that does not offer trials."""
+
+
+def term_end(pool: SlotPool, start: datetime) -> datetime:
+    """When a fixed-term sale of ``pool`` starting at ``start`` ends."""
+    return start + timedelta(days=pool.term_days)
+
+
+def occupied_pool(tenant, listing: Listing) -> SlotPool | None:
+    """The pool whose unit ``listing`` currently occupies, if any."""
+    slot = (
+        Slot.all_tenants.select_related("pool")
+        .filter(tenant_id=tenant.pk, listing=listing, state=State.OCCUPIED)
+        .first()
+    )
+    return slot.pool if slot else None
+
+
 def occupy_held(tenant, listing: Listing, *, term_days: int | None, ends_at: datetime | None,
-                now: datetime | None = None) -> Slot:
+                now: datetime | None = None, trial: bool = False) -> Slot:
     """Payment succeeded: turn ``listing``'s hold into an occupation. A hold
     whose TTL lapsed but was not yet reaped still converts -- the money is
     taken. If it was already reaped, a free unit is taken instead; with none
     left ``SlotsFull`` is raised and nothing is written. Runs inside the
-    caller's transaction."""
+    caller's transaction.
+
+    The pool decides the term: a fixed-term pool occupies for its own length
+    from ``now``, a recurring pool records its length against the caller's end.
+    A trial occupies until ``ends_at`` (the trial's end) with no term, and is
+    refused with ``TrialsOff`` when the pool does not offer trials."""
     if not transaction.get_connection().in_atomic_block:
         raise PoolError("A slot is occupied inside a transaction.")
     slot = (
@@ -421,6 +473,15 @@ def occupy_held(tenant, listing: Listing, *, term_days: int | None, ends_at: dat
     )
     if slot is None:
         slot = _lock_any_available(tenant, listing)
+    pool = slot.pool
+    if trial:
+        if not pool.trial_enabled:
+            raise TrialsOff("This slot pool does not offer trials.")
+        term_days = None
+    elif pool.billing_mode == SlotPool.BillingMode.TERM:
+        term_days, ends_at = pool.term_days, term_end(pool, now or timezone.now())
+    elif pool.term_days:
+        term_days = pool.term_days
     slot.state, slot.listing, slot.hold_expires_at = State.OCCUPIED, listing, None
     slot.save(update_fields=["state", "listing", "hold_expires_at"])
     emit(

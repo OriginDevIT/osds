@@ -123,6 +123,20 @@ def _clear_comp(ent: Entitlement) -> None:
     ent.comp_expires_at = None
 
 
+def _adopt_pool_term(ent: Entitlement, pool, *, start) -> None:
+    """Take the term from the pool the listing occupies. A fixed-term pool owns
+    the end date; a recurring pool only records its length."""
+    if pool.billing_mode == pool.BillingMode.TERM:
+        ent.billing_mode = Entitlement.BillingMode.TERM
+        ent.term_days = pool.term_days
+        ent.current_period_end = slots.term_end(pool, start)
+    elif pool.term_days:
+        ent.term_days = pool.term_days
+    else:
+        return
+    ent.save(update_fields=["billing_mode", "term_days", "current_period_end", "updated_at"])
+
+
 def _enter_dunning(ent: Entitlement, now, code: str, attempt) -> None:
     ent.dunning_started_at = now
     ent.dunning_ends_at = now + DUNNING
@@ -351,6 +365,7 @@ def apply_trigger(
 
         prior_tier = listing.current_tier
         prior_tier_id = ent.tier_id
+        prior_end = ent.current_period_end
         facts = _mutate(ent, trigger, rule, now, params)
         ent.save()
         # A comp's slot goes back when the comp ends, moves tier, or is granted
@@ -362,14 +377,26 @@ def apply_trigger(
             slots.release_listing(tenant, listing, reason="comp_ended")
 
         # Paying for a slot-backed tier turns the hold taken at checkout into an
-        # occupation; a refund returns the unit.
+        # occupation, on the pool's term; a refund or any expiry returns the unit.
         if trigger in (Trigger.START, Trigger.START_TRIAL) and ent.tier.uses_slot:
-            slots.occupy_held(
+            trial = trigger == Trigger.START_TRIAL
+            slot = slots.occupy_held(
                 tenant, listing, term_days=ent.term_days, ends_at=ent.current_period_end,
-                now=now,
+                now=now, trial=trial,
             )
+            if not trial:
+                _adopt_pool_term(ent, slot.pool, start=now)
+        elif trigger == Trigger.PAYMENT_SUCCEEDED and ent.tier.uses_slot:
+            pool = slots.occupied_pool(tenant, listing)
+            if pool is not None:
+                # A renewal inside the term runs on from the old end; a lapsed
+                # or converting one starts now.
+                live = prior in (S.ACTIVE, S.TRIALING) and prior_end is not None and prior_end > now
+                _adopt_pool_term(ent, pool, start=prior_end if live else now)
         elif trigger == Trigger.REFUND:
             slots.release_listing(tenant, listing, reason="refund")
+        elif ent.status == S.EXPIRED:
+            slots.release_listing(tenant, listing, reason=rule.expired_cause or "expired")
 
         # The effective tier, and the rank-0 name the downgrade event carries.
         target = effective_tier(tenant, ent)
