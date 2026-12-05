@@ -25,6 +25,7 @@ from django.http import (
 from django.shortcuts import get_object_or_404, render
 from django.views.decorators.http import require_safe
 
+from billing import slot_fill
 from directory import leads, routing, sitemaps
 from directory.models import Category, Listing, ListingType, MediaAsset, PathRedirect
 from directory.search import search
@@ -214,6 +215,7 @@ def _category_page(request, listing_type, slug, *, multi):
         request,
         "public/category.html",
         {
+            "featured": slot_fill.featured_fill(request.tenant, category=category),
             "listing_type": listing_type,
             "category": category,
             "children": children,

@@ -21,6 +21,14 @@
 
 <p class="muted">{{ total }} listing{{ total|pluralize }}</p>
 
+{% if featured %}
+<section class="featured" aria-label="Featured">
+  {% for listing in featured %}
+    {% include "public/_card.html" with listing=listing listing_type=listing_type multi=multi %}
+  {% endfor %}
+</section>
+{% endif %}
+
 {% for listing in page_obj %}
   {% include "public/_card.html" with listing=listing listing_type=listing_type multi=multi %}
 {% empty %}
