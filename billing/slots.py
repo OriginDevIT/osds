@@ -18,12 +18,15 @@ from django.utils import timezone
 from audit import events
 from audit.command_log import settings_command
 from audit.outbox import emit
-from billing.models import Slot, SlotPool, Tier
-from directory.models import Category, Listing
+from audit.mail import enqueue
+from billing import machine
+from billing.models import Entitlement, Slot, SlotPool, SlotWaitlistEntry, Tier
+from directory.models import Category, DirectoryUser, Listing
 
 HOLD_TTL = timedelta(minutes=15)  # spec §6.6: holds expire after 15 minutes
 TERM_DAYS = (30, 60, 90, 365)  # spec §6.6: the lengths a pool may sell
 HOLD_RELEASE_REASONS = ("expired", "abandoned", "payment_failed")
+WAITLIST_CLEAR_REASONS = ("renewed", "sold")
 
 Scope = SlotPool.Scope
 State = Slot.State
@@ -495,6 +498,7 @@ def occupy_held(tenant, listing: Listing, *, term_days: int | None, ends_at: dat
             "ends_at": ends_at.isoformat() if ends_at else None,
         },
     )
+    _after_sale(tenant, pool, listing, now=now or timezone.now())
     return slot
 
 
@@ -506,3 +510,166 @@ def _lock_any_available(tenant, listing: Listing) -> Slot:
                 slot.pool = pool
                 return slot
     raise SlotsFull("No slot is available in any pool covering this listing.")
+
+
+# --- waitlist -----------------------------------------------------------------
+#
+# Membership reserves nothing and orders nothing. A member is told once, ten
+# days out, that a unit *may* free up; the hold on the unit still decides who
+# gets it. The list is cleared when the incumbent renews or the unit is sold.
+
+WAITLIST_KIND = "slot.waitlist_notified"
+
+
+def scope_label(tenant, pool: SlotPool) -> str:
+    """The scope as a reader names it, for the waitlist notice."""
+    place = pool.locality
+    category = pool.category.name if pool.category_id else ""
+    if category and place:
+        return f"{category} in {place}"
+    return category or place or tenant.name
+
+
+def _expiring_end(tenant, pool: SlotPool, now: datetime) -> datetime | None:
+    """The earliest end among the pool's occupying term entitlements that falls
+    inside the renewal window: when a unit *may* come free."""
+    occupants = Slot.all_tenants.filter(
+        tenant_id=tenant.pk, pool=pool, state=State.OCCUPIED, listing__isnull=False
+    ).values("listing_id")
+    return (
+        Entitlement.all_tenants.filter(
+            tenant_id=tenant.pk,
+            listing_id__in=occupants,
+            status=Entitlement.Status.ACTIVE,
+            billing_mode=Entitlement.BillingMode.TERM,
+            current_period_end__gt=now,
+            current_period_end__lte=now + machine.RENEWAL_NOTICE,
+        )
+        .order_by("current_period_end")
+        .values_list("current_period_end", flat=True)
+        .first()
+    )
+
+
+def join_waitlist(tenant, pool: SlotPool, listing: Listing, *, user: DirectoryUser,
+                  now: datetime | None = None) -> SlotWaitlistEntry:
+    """Queue ``listing`` for a unit of ``pool``. Joining again returns the
+    existing entry with no second event. A listing that already holds or occupies
+    a unit of the pool has nothing to wait for and is refused."""
+    now = now or timezone.now()
+    if pool.tenant_id != tenant.pk or listing.tenant_id != tenant.pk or user.tenant_id != tenant.pk:
+        raise PoolError("The pool, listing and user must belong to one tenant.")
+    with transaction.atomic():
+        if Slot.all_tenants.filter(
+            tenant_id=tenant.pk, pool=pool, listing=listing, state__in=(State.HELD, State.OCCUPIED)
+        ).exists():
+            raise PoolError("This listing already has a unit of this pool.")
+        existing = SlotWaitlistEntry.all_tenants.filter(
+            tenant_id=tenant.pk, pool=pool, listing=listing, cleared_at__isnull=True
+        ).first()
+        if existing is not None:
+            return existing
+        entry = SlotWaitlistEntry.all_tenants.create(
+            tenant=tenant, pool=pool, listing=listing, user=user, created_at=now
+        )
+        emit(
+            events.SLOT_WAITLIST_JOINED,
+            subject=entry.public_id,
+            tenant=tenant,
+            actor=_SYSTEM,
+            data={
+                "pool_id": pool.public_id, "user_id": user.public_id,
+                "listing_id": listing.public_id,
+            },
+        )
+    return entry
+
+
+def notify_waitlist(tenant, pool: SlotPool, *, now: datetime) -> int:
+    """T-10: tell each member not yet told that a unit of ``pool`` may become
+    available on the end of the soonest-ending term. Returns how many were told;
+    nothing is written when no term is ending or everyone was already told."""
+    end = _expiring_end(tenant, pool, now)
+    if end is None:
+        return 0
+    with transaction.atomic():
+        entries = list(
+            SlotWaitlistEntry.all_tenants.select_for_update()
+            .select_related("user")
+            .filter(tenant_id=tenant.pk, pool=pool, cleared_at__isnull=True, notified_at__isnull=True)
+            .order_by("id")
+        )
+        if not entries:
+            return 0
+        scope = scope_label(tenant, pool)
+        for entry in entries:
+            entry.notified_at, entry.expected_available_at = now, end
+            entry.save(update_fields=["notified_at", "expected_available_at"])
+            enqueue(
+                tenant=tenant, kind=WAITLIST_KIND, to_address=entry.user.email,
+                subject=f"A {pool.tier.name} slot in {scope} may become available",
+                body_text=(
+                    f"A {pool.tier.name} slot in {scope} may become available on "
+                    f"{end:%Y-%m-%d} UTC.\n\nThe current holder may renew, in which "
+                    f"case it will not. No slot is reserved for anyone on the waitlist: "
+                    f"if it does become available, the first completed checkout wins."
+                ),
+                expires_at=end,
+            )
+        emit(
+            events.SLOT_WAITLIST_NOTIFIED,
+            subject=pool.public_id,
+            tenant=tenant,
+            actor=_SYSTEM,
+            data={
+                "pool_id": pool.public_id, "recipient_count": len(entries),
+                "expected_available_at": end.isoformat(),
+            },
+        )
+    return len(entries)
+
+
+def clear_waitlist(tenant, pool: SlotPool, *, reason: str, now: datetime,
+                   buyer: Listing | None = None) -> int:
+    """End the notified members' wait: the incumbent ``renewed`` or the unit was
+    ``sold``. Members never told anything stay queued. ``buyer``'s own entry, if
+    it has one, ends silently. Emits one ``slot.waitlist_cleared`` when anyone
+    who was told is cleared; returns how many entries ended."""
+    if reason not in WAITLIST_CLEAR_REASONS:
+        raise PoolError(f"Unknown waitlist clear reason {reason!r}.")
+    with transaction.atomic():
+        active = SlotWaitlistEntry.all_tenants.select_for_update().filter(
+            tenant_id=tenant.pk, pool=pool, cleared_at__isnull=True
+        )
+        rows = [e for e in active if e.notified_at is not None
+                or (buyer is not None and e.listing_id == buyer.pk)]
+        told = sum(1 for e in rows if e.notified_at is not None)
+        for entry in rows:
+            entry.cleared_at = now
+            entry.save(update_fields=["cleared_at"])
+        if told:
+            emit(
+                events.SLOT_WAITLIST_CLEARED,
+                subject=pool.public_id,
+                tenant=tenant,
+                actor=_SYSTEM,
+                data={"pool_id": pool.public_id, "reason": reason},
+            )
+    return len(rows)
+
+
+def after_renewal(tenant, pool: SlotPool, *, now: datetime) -> None:
+    """A payment landed on an occupant of ``pool``: if no unit is still due to
+    end inside the window, the notified members were told something no longer
+    true."""
+    if _expiring_end(tenant, pool, now) is None:
+        clear_waitlist(tenant, pool, reason="renewed", now=now)
+
+
+def _after_sale(tenant, pool: SlotPool, listing: Listing, *, now: datetime) -> None:
+    """A unit of ``pool`` was taken. With none left to sell the notified members
+    lost the race."""
+    if not Slot.all_tenants.filter(
+        tenant_id=tenant.pk, pool=pool, state__in=(State.AVAILABLE, State.HELD)
+    ).exists():
+        clear_waitlist(tenant, pool, reason="sold", now=now, buyer=listing)

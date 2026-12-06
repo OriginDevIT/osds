@@ -393,6 +393,7 @@ def apply_trigger(
                 # or converting one starts now.
                 live = prior in (S.ACTIVE, S.TRIALING) and prior_end is not None and prior_end > now
                 _adopt_pool_term(ent, pool, start=prior_end if live else now)
+                slots.after_renewal(tenant, pool, now=now)
         elif trigger == Trigger.REFUND:
             slots.release_listing(tenant, listing, reason="refund")
         elif ent.status == S.EXPIRED:
