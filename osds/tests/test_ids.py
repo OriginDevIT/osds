@@ -34,6 +34,7 @@ _FACTORIES = [
     (ids.scp_id, "scp_"),
     (ids.pool_id, "pool_"),
     (ids.slot_id, "slot_"),
+    (ids.wlist_id, "wlist_"),
 ]
 
 
