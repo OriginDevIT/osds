@@ -103,3 +103,7 @@ def pool_id() -> str:
 
 def slot_id() -> str:
     return _prefixed("slot_")
+
+
+def wlist_id() -> str:
+    return _prefixed("wlist_")

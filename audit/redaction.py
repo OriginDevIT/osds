@@ -116,6 +116,9 @@ NO_PII: "frozenset[str]" = frozenset(
         "slot.hold_released",  # a fixed reason code: no contact data
         "slot.occupied",  # public ids, term_days, ends_at: no contact data
         "slot.released",  # public ids and a fixed reason code: no contact data
+        "slot.waitlist_joined",  # pool, user and listing public ids: no contact data
+        "slot.waitlist_notified",  # a pool id, a head count, a date: no contact data
+        "slot.waitlist_cleared",  # a pool id and a fixed reason code: no contact data
     }
 )
 

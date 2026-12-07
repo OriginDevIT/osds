@@ -23,7 +23,7 @@ from audit.outbox import emit
 from audit.worker.tick import TickResult
 from billing import entitlements, machine, slots
 from billing.machine import Trigger
-from billing.models import Entitlement, Slot
+from billing.models import Entitlement, Slot, SlotWaitlistEntry
 from osds.tenancy import tenant_context
 from tenants.models import Tenant
 
@@ -140,3 +140,19 @@ def slot_hold_expiry(*, now) -> TickResult:
         if done >= CHUNK:
             break
     return TickResult(done=done, more=done >= CHUNK)
+
+
+def slot_waitlist_notices(*, now) -> TickResult:
+    """Spec §6.6: ten days before a unit's term ends, tell each waitlist member
+    a slot *may* become available. Emits ``slot.waitlist_notified`` once per
+    pool per run that told anyone. Idempotent: a told member is not told again."""
+    pools = list(
+        SlotWaitlistEntry.all_tenants.filter(cleared_at__isnull=True, notified_at__isnull=True)
+        .select_related("tenant", "pool", "pool__tier", "pool__category")
+        .order_by("pool_id").distinct("pool_id")[:CHUNK]
+    )
+    done = 0
+    for entry in pools:
+        with tenant_context(entry.tenant):
+            done += slots.notify_waitlist(entry.tenant, entry.pool, now=now)
+    return TickResult(done=done, more=len(pools) == CHUNK)

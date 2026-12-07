@@ -12,7 +12,7 @@ from django.db import models
 from django.utils import timezone
 
 from osds.db import TenantScopedManager
-from osds.ids import chk_id, ent_id, pool_id, slot_id, tier_id
+from osds.ids import chk_id, ent_id, pool_id, slot_id, tier_id, wlist_id
 
 
 class Tier(models.Model):
@@ -387,6 +387,49 @@ class Slot(models.Model):
             models.Index(fields=["pool", "state"]),
             models.Index(fields=["state", "hold_expires_at"], name="slots_hold_expiry_idx"),
         ]
+
+    def __str__(self) -> str:
+        return self.public_id
+
+
+class SlotWaitlistEntry(models.Model):
+    """A listing queued for a unit of a full pool (spec §6.6). Membership is not
+    a reservation and carries no order: the entry exists so the member can be
+    told a unit *may* free up and told when that stopped being true. An active
+    entry has ``cleared_at`` null."""
+
+    tenant = models.ForeignKey(
+        "tenants.Tenant", on_delete=models.CASCADE, related_name="slot_waitlist_entries"
+    )
+    public_id = models.CharField(
+        max_length=40, unique=True, editable=False, default=wlist_id
+    )
+    pool = models.ForeignKey(SlotPool, on_delete=models.CASCADE, related_name="waitlist")
+    listing = models.ForeignKey(
+        "directory.Listing", on_delete=models.CASCADE, related_name="slot_waitlist_entries"
+    )
+    user = models.ForeignKey(
+        "directory.DirectoryUser", on_delete=models.CASCADE, related_name="slot_waitlist_entries"
+    )
+    created_at = models.DateTimeField(default=timezone.now, editable=False)
+    # Set when the T-10 notice went out; ``expected_available_at`` is the end it named.
+    notified_at = models.DateTimeField(null=True, blank=True)
+    expected_available_at = models.DateTimeField(null=True, blank=True)
+    cleared_at = models.DateTimeField(null=True, blank=True)
+
+    objects = TenantScopedManager()
+    all_tenants = models.Manager()
+
+    class Meta:
+        db_table = "slot_waitlist_entries"
+        constraints = [
+            models.UniqueConstraint(
+                fields=["pool", "listing"],
+                condition=models.Q(cleared_at__isnull=True),
+                name="uniq_active_waitlist_entry",
+            ),
+        ]
+        indexes = [models.Index(fields=["pool", "cleared_at"], name="slot_waitlist_active_idx")]
 
     def __str__(self) -> str:
         return self.public_id
