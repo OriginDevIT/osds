@@ -30,7 +30,7 @@ from audit import events
 from audit.command_log import log_conclude, log_received, log_replay, require_autocommit
 from audit.models import CommandLog
 from audit.outbox import emit
-from billing import entitlements, machine
+from billing import entitlements, machine, payments, slots
 from billing.machine import Trigger
 from billing.models import CheckoutAttempt, Entitlement, PaymentReceipt, Tier
 from directory.models import Listing
@@ -49,6 +49,20 @@ class ReportRefused(Exception):
         # and that write has to survive the rollback of this one.
         self.attempt_pk = attempt_pk
         super().__init__(reason)
+
+
+class RefundFailed(Exception):
+    """A purchase core could not honour, and the provider could not refund it.
+    Nothing is recorded, so the provider's redelivery tries again."""
+
+
+class _Unserved(Exception):
+    """A payment arrived for a slot that is no longer there."""
+
+    def __init__(self, listing, attempt):
+        self.listing = listing
+        self.attempt = attempt
+        super().__init__("slot_unavailable")
 
 
 @dataclass
@@ -98,6 +112,10 @@ def report_payment(tenant, *, adapter_id: str, report: PaymentReport, now=None) 
         # Another delivery of the same event won the receipt.
         log_conclude(row, outcome="applied", problem={"idempotent_replay": True})
         return ReportResult("replayed")
+    except _Unserved as exc:
+        return _refund_unserved(
+            tenant, adapter_id=adapter_id, report=report, row=row, actor=actor, now=now, exc=exc
+        )
     except ReportRefused as exc:
         log_conclude(row, outcome="rejected", problem={"reason": exc.reason})
         _ignore(tenant, adapter_id=adapter_id, report=report, reason=exc.reason)
@@ -108,6 +126,58 @@ def report_payment(tenant, *, adapter_id: str, report: PaymentReport, now=None) 
         return ReportResult("ignored", exc.reason)
     log_conclude(row, outcome="applied", result_event_id=event_id)
     return ReportResult("applied")
+
+
+def _refund_unserved(tenant, *, adapter_id, report, row, actor, now, exc) -> ReportResult:
+    """A payment landed after its hold expired and no unit is left. The unit was
+    already freed by the expiry tick and nothing here touches a slot: the
+    provider is asked to return the money (outside any transaction), and only
+    once it has is the event recorded -- so a refund that failed is redelivered
+    rather than acknowledged."""
+    reason = "slot_unavailable"
+    try:
+        payments.refund_unserved(
+            tenant, payment_ref=dict(report.payment_ref or {}), invoice_ref=report.invoice_ref
+        )
+    except payments.PaymentRefused as refused:
+        log_conclude(row, outcome="rejected", problem={"reason": "refund_failed"})
+        raise RefundFailed(refused.reason) from refused
+    try:
+        event_id = _record_refund(
+            tenant, adapter_id=adapter_id, report=report, actor=actor, exc=exc, reason=reason
+        )
+    except IntegrityError:
+        log_conclude(row, outcome="applied", problem={"idempotent_replay": True})
+        return ReportResult("replayed")
+    attempt = exc.attempt
+    if attempt is not None:
+        CheckoutAttempt.objects.filter(
+            pk=attempt.pk, status=CheckoutAttempt.Status.STARTED
+        ).update(status=CheckoutAttempt.Status.COMPLETED, completed_at=now)
+    log_conclude(row, outcome="rejected", problem={"reason": reason, "refunded": True},
+                 result_event_id=event_id)
+    return ReportResult("ignored", reason)
+
+
+@transaction.atomic
+def _record_refund(tenant, *, adapter_id, report, actor, exc, reason) -> str:
+    PaymentReceipt.objects.create(
+        tenant=tenant, adapter_id=adapter_id, kind=report.kind[:40],
+        external_event_id=report.external_event_id[:200],
+        outcome=PaymentReceipt.Outcome.IGNORED, reason=reason, listing=exc.listing,
+    )
+    attempt = exc.attempt
+    amount = report.amount_minor
+    if amount is None and attempt is not None and report.trial_ends_at is None:
+        amount = attempt.tier.price_minor
+    currency = report.currency or (attempt.tier.currency if attempt is not None else "")
+    event = emit(
+        events.BILLING_REFUND_ISSUED,
+        subject=exc.listing.public_id, tenant=tenant, actor=actor, origin=adapter_id,
+        data={"listing_id": exc.listing.public_id, "amount": amount, "currency": currency,
+              "reason": reason, "issued_by": "core"},
+    )
+    return event.event_id
 
 
 def _ignore(tenant, *, adapter_id, report, reason) -> None:
@@ -251,6 +321,10 @@ def _apply(tenant, *, adapter_id, report: PaymentReport, actor, now) -> str:
         entitlements.apply_trigger(
             tenant, listing, trigger, now=now, actor=actor, origin=adapter_id, **params
         )
+    except slots.SlotsFull as exc:
+        # Paid for a unit that is gone. Leaving the block rolls the receipt and
+        # every write back; the refund is made by the caller, outside it.
+        raise _Unserved(listing, attempt) from exc
     except (machine.InvalidTransition, entitlements.EntitlementError) as exc:
         invalid = isinstance(exc, machine.InvalidTransition)
         done = (

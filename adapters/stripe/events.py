@@ -47,6 +47,28 @@ from osds.adapter_api import PaymentError, PaymentReport
 
 ADAPTER = cfg.ADAPTER_ID
 
+# Metadata set on a subscription whose purchase core refused and refunded. The
+# refund's ``charge.refunded`` then reports nothing: there is no plan to end.
+UNSERVED_KEY = "unserved_purchase"
+
+
+def id_of(value) -> str:
+    """The id of an expandable field: a bare id or the expanded object."""
+    return value.get("id", "") if isinstance(value, dict) else (value or "")
+
+
+def invoice_payment_intent(invoice: dict) -> str:
+    """The payment intent that paid an invoice, in either API shape: on the
+    invoice in older versions, on its ``payments`` in newer ones."""
+    intent = id_of(invoice.get("payment_intent"))
+    if intent:
+        return intent
+    for item in (invoice.get("payments") or {}).get("data", []):
+        intent = id_of((item.get("payment") or {}).get("payment_intent"))
+        if intent and item.get("status", "paid") == "paid":
+            return intent
+    return ""
+
 
 def _ts(value) -> "datetime | None":
     if value in (None, "", 0):
@@ -244,7 +266,10 @@ def _charge_refunded(event, client, config) -> "list[PaymentReport]":
         return []
     found = client.get("subscriptions", {"customer": customer, "status": "all", "limit": 10})
     for sub in found.get("data", []):
-        attempt, listing = _meta_ids(sub.get("metadata") or {})
+        meta = sub.get("metadata") or {}
+        attempt, listing = _meta_ids(meta)
+        if meta.get(UNSERVED_KEY):
+            continue  # the refund of a purchase core never honoured: no plan, no slot
         if attempt or listing:
             return [PaymentReport(
                 kind="refunded", external_event_id=event["id"],

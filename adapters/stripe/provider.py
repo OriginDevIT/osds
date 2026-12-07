@@ -109,6 +109,46 @@ class StripeProvider:
         except StripeNotFound:
             return  # already gone: the outcome asked for
 
+    def refund_payment(self, ctx, payment_ref: dict, *, invoice_ref: str = "") -> None:
+        """End the subscription and refund its first payment in full.
+
+        The subscription is marked first, so the ``charge.refunded`` that follows
+        is recognised as the return of a purchase core never honoured, then
+        cancelled so it bills no more, then the invoice's payment is refunded.
+        Each step tolerates having already happened: a retry after a partial
+        failure finishes the job and a repeat after success changes nothing.
+        """
+        client = StripeClient(ctx)
+        sub_id = path_id("sub", (payment_ref or {}).get("external_id", ""))
+        try:
+            sub = client.get(f"subscriptions/{sub_id}")
+        except StripeNotFound:
+            sub = {"status": "canceled"}
+        if sub.get("status") != "canceled":
+            client.post(f"subscriptions/{sub_id}", {"metadata": {stripe_events.UNSERVED_KEY: "true"}})
+            try:
+                client.delete(f"subscriptions/{sub_id}")
+            except StripeNotFound:
+                pass
+
+        invoice_id = invoice_ref or stripe_events.id_of(sub.get("latest_invoice"))
+        if not invoice_id:
+            raise PaymentError("there is no invoice to refund")
+        invoice = client.get(f"invoices/{path_id('in', invoice_id)}", {"expand": ["payments"]})
+        if not invoice.get("amount_paid"):
+            return  # a trial's $0 invoice: nothing was taken
+        intent = stripe_events.invoice_payment_intent(invoice)
+        if not intent:
+            raise PaymentError("the invoice has no payment to refund")
+        try:
+            client.post(
+                "refunds", {"payment_intent": intent, "metadata": {stripe_events.UNSERVED_KEY: "true"}},
+                idempotency_key=f"refund-{invoice_id}",
+            )
+        except PaymentError as exc:
+            if "charge_already_refunded" not in str(exc):
+                raise
+
     def portal_url(self, ctx, payment_ref: dict, return_url: str) -> "str | None":
         customer = (payment_ref or {}).get("customer", "")
         if not customer:

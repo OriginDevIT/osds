@@ -16,8 +16,16 @@ capabilities. One provider object is registered under both names and exposes::
     def settings_fields(self) -> list[SettingField]
     def create_checkout(self, ctx, request: CheckoutRequest) -> CheckoutResult
     def cancel_subscription(self, ctx, payment_ref: dict, *, at_period_end: bool) -> None
+    def refund_payment(self, ctx, payment_ref: dict, *, invoice_ref: str = "") -> None
     def portal_url(self, ctx, payment_ref: dict, return_url: str) -> "str | None"
     def inbound(self, ctx, request: InboundRequest) -> InboundResult
+
+``refund_payment`` returns a payment core cannot honour (a purchase that landed
+after its slot hold expired with no unit left): it ends the subscription named
+by ``payment_ref`` so it bills no more and refunds the payment in full,
+identified by ``invoice_ref`` when the report carried one. It is idempotent --
+repeating it after a success is a success -- and raises ``PaymentError`` when
+the money could not be returned, so core can try again.
 
 Money is integer minor units plus an ISO 4217 code, never a float.
 """
