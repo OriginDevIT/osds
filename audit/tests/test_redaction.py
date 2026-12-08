@@ -252,6 +252,7 @@ REVIEWED_NOT_PII = {
     ("claim.verification_failed", "reason"): "one of wrong_code, cooldown, locked, ineligible: fixed codes",
     ("slot.hold_released", "reason"): "fixed codes only (expired, abandoned, or the code a release_hold caller passes: payment_failed), never typed by a person",
     ("slot.waitlist_cleared", "reason"): "renewed or sold, enforced against billing.slots.WAITLIST_CLEAR_REASONS; never typed by a person",
+    ("billing.refund_issued", "reason"): "core passes the fixed code slot_unavailable; the only provider adapter passes the fixed code refunded; never typed by a person",
     ("slot.released", "reason"): "the sole caller (billing/entitlements.py) passes the fixed code comp_ended",
 }
 
