@@ -287,6 +287,25 @@ def _apply_cancel(tenant, *, listing, by, reason, actor, now) -> str:
     return event.event_id
 
 
+# --- refund -------------------------------------------------------------------------
+
+
+def refund_unserved(tenant, *, payment_ref: dict, invoice_ref: str = "") -> None:
+    """Ask the provider to end a subscription and refund the payment behind it:
+    a purchase core cannot honour. Called with no transaction open -- a network
+    round trip must never hold a row lock. Raises ``PaymentRefused`` when the
+    money could not be returned; the caller retries."""
+    prov = provider()
+    if prov is None or not hasattr(prov, "refund_payment"):
+        raise PaymentRefused("unavailable")
+    try:
+        prov.refund_payment(
+            build_context(tenant, prov), dict(payment_ref or {}), invoice_ref=invoice_ref
+        )
+    except (PaymentError, SecretNotFound) as exc:
+        raise PaymentRefused("provider_error") from exc
+
+
 def portal_url(tenant, *, listing: Listing, user: DirectoryUser, return_url: str) -> "str | None":
     """The provider's card-update page for this owner's listing, or ``None``."""
     _owned_listing(listing, user)

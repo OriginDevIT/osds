@@ -467,3 +467,83 @@ class RefundTests(SimpleTestCase):
     def test_a_lookup_failure_is_retried(self):
         self.http.add("GET", "subscriptions", {"error": {"type": "api_error"}}, status=500)
         self.assertEqual(webhook(self.p, self.ctx, event("charge.refunded", self.charge)).status, 503)
+
+
+class RefundPaymentTests(SimpleTestCase):
+    def setUp(self):
+        self.p, self.http = StripeProvider(), FakeHttp()
+        self.ctx = make_ctx(self.http)
+        self.ref = {"adapter": "stripe", "external_id": "sub_1", "customer": "cus_1"}
+        self.http.add("GET", "subscriptions/sub_1", {"id": "sub_1", "status": "active", "latest_invoice": "in_1"})
+        self.http.add("POST", "subscriptions/sub_1", {"id": "sub_1"})
+        self.http.add("DELETE", "subscriptions/sub_1", {"id": "sub_1"})
+        self.http.add("GET", "invoices/in_1", {"id": "in_1", "amount_paid": 4900, "payment_intent": "pi_1"})
+        self.http.add("POST", "refunds", {"id": "re_1"})
+
+    def calls(self, method, prefix):
+        return [c for c in self.http.calls if c["method"] == method and f"/v1/{prefix}" in c["url"]]
+
+    def test_marks_cancels_then_refunds_the_invoice_payment(self):
+        self.p.refund_payment(self.ctx, self.ref)
+        order = [(c["method"], c["url"].split("/v1/")[1].split("?")[0]) for c in self.http.calls]
+        self.assertEqual(order, [
+            ("GET", "subscriptions/sub_1"), ("POST", "subscriptions/sub_1"),
+            ("DELETE", "subscriptions/sub_1"), ("GET", "invoices/in_1"), ("POST", "refunds"),
+        ])
+        self.assertEqual(parse_qs(self.calls("POST", "subscriptions")[0]["body"].decode()),
+                         {"metadata[unserved_purchase]": ["true"]})
+        refund = self.calls("POST", "refunds")[0]
+        self.assertEqual(parse_qs(refund["body"].decode()),
+                         {"payment_intent": ["pi_1"], "metadata[unserved_purchase]": ["true"]})
+        self.assertEqual(refund["headers"]["Idempotency-Key"], "refund-in_1")
+
+    def test_the_report_invoice_wins_over_the_latest(self):
+        self.http.add("GET", "invoices/in_9", {"id": "in_9", "amount_paid": 4900, "payment_intent": {"id": "pi_9"}})
+        self.p.refund_payment(self.ctx, self.ref, invoice_ref="in_9")
+        self.assertIn("payment_intent=pi_9", self.calls("POST", "refunds")[0]["body"].decode())
+
+    def test_the_newer_invoice_shape(self):
+        self.http.add("GET", "invoices/in_1", {"id": "in_1", "amount_paid": 4900, "payments": {"data": [
+            {"status": "paid", "payment": {"type": "payment_intent", "payment_intent": "pi_2"}}]}})
+        self.p.refund_payment(self.ctx, self.ref)
+        self.assertIn("payment_intent=pi_2", self.calls("POST", "refunds")[0]["body"].decode())
+
+    def test_a_trial_is_cancelled_with_nothing_to_refund(self):
+        self.http.add("GET", "invoices/in_1", {"id": "in_1", "amount_paid": 0})
+        self.p.refund_payment(self.ctx, self.ref)
+        self.assertEqual(len(self.calls("DELETE", "subscriptions")), 1)
+        self.assertEqual(self.calls("POST", "refunds"), [])
+
+    def test_a_retry_after_the_subscription_ended_only_refunds(self):
+        self.http.add("GET", "subscriptions/sub_1", {"id": "sub_1", "status": "canceled", "latest_invoice": "in_1"})
+        self.p.refund_payment(self.ctx, self.ref)
+        self.assertEqual(self.calls("DELETE", "subscriptions") + self.calls("POST", "subscriptions"), [])
+        self.assertEqual(len(self.calls("POST", "refunds")), 1)
+
+    def test_an_already_refunded_charge_is_success(self):
+        self.http.add("POST", "refunds", {"error": {"type": "invalid_request_error",
+                                                    "code": "charge_already_refunded"}}, status=400)
+        self.p.refund_payment(self.ctx, self.ref)
+
+    def test_other_refund_errors_propagate(self):
+        self.http.add("POST", "refunds", {"error": {"type": "api_error"}}, status=500)
+        with self.assertRaises(PaymentError):
+            self.p.refund_payment(self.ctx, self.ref)
+
+    def test_a_paid_invoice_with_no_payment_is_an_error(self):
+        self.http.add("GET", "invoices/in_1", {"id": "in_1", "amount_paid": 4900})
+        with self.assertRaises(PaymentError):
+            self.p.refund_payment(self.ctx, self.ref)
+
+    def test_a_stored_reference_cannot_redirect_the_call(self):
+        for bad in ("sub_1/../customers", "cus_1", ""):
+            with self.subTest(bad=bad), self.assertRaises(PaymentError):
+                self.p.refund_payment(self.ctx, {"external_id": bad})
+        with self.assertRaises(PaymentError):
+            self.p.refund_payment(self.ctx, self.ref, invoice_ref="in_1/../x")
+
+    def test_the_refund_of_an_unserved_purchase_reports_nothing(self):
+        meta = {**META, "unserved_purchase": "true"}
+        self.http.add("GET", "subscriptions", {"data": [{"id": "sub_1", "metadata": meta}]})
+        charge = {"id": "ch_1", "customer": "cus_1", "refunded": True, "amount_refunded": 4900, "currency": "usd"}
+        self.assertEqual(webhook(self.p, self.ctx, event("charge.refunded", charge)).reports, ())

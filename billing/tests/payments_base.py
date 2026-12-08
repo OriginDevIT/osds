@@ -51,8 +51,10 @@ class StubProvider:
         self.checkouts: list = []
         self.cancels: list = []
         self.portals: list = []
+        self.refunds: list = []
         self.fail_checkout = False
         self.fail_cancel = False
+        self.fail_refund = False
         self.portal = "https://stubpay.test/portal/abc"
 
     def available(self, ctx) -> bool:
@@ -76,6 +78,11 @@ class StubProvider:
     def cancel_subscription(self, ctx, payment_ref, *, at_period_end):
         self.cancels.append((dict(payment_ref), at_period_end))
         if self.fail_cancel:
+            raise PaymentError("boom")
+
+    def refund_payment(self, ctx, payment_ref, *, invoice_ref=""):
+        self.refunds.append((dict(payment_ref), invoice_ref))
+        if self.fail_refund:
             raise PaymentError("boom")
 
     def portal_url(self, ctx, payment_ref, return_url):

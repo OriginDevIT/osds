@@ -90,6 +90,9 @@ def adapter_inbound(request, adapter_id):
 
     counts = {"applied": 0, "replayed": 0, "ignored": 0}
     for report in result.reports:
-        outcome = reports.report_payment(tenant, adapter_id=adapter_id, report=report, now=now)
+        try:
+            outcome = reports.report_payment(tenant, adapter_id=adapter_id, report=report, now=now)
+        except reports.RefundFailed:
+            return HttpResponse("refund failed", status=503)  # the provider retries
         counts[outcome.outcome] += 1
     return JsonResponse({"received": len(result.reports), **counts})
